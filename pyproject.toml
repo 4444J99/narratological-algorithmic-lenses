@@ -4,9 +4,9 @@ dev = [
     "pytest-cov>=7.1.0",
     "pytest-asyncio>=1.5.0",
     "httpx>=0.28.1",
-    "ruff>=0.17.5",
+    "ruff>=0.17.6",
     "mypy>=2.4.1",
-    "openai>=3.54.0",
+    "openai>=3.59.0",
 ]
 
 [tool.uv.workspace]

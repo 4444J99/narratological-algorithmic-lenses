@@ -85,3 +85,70 @@ def test_parse_fountain_long_non_path_string_is_treated_as_content():
     assert script.scene_count == 1
     assert script.page_count > 1
     assert script.scenes[0].slug == "INT. ROOM - DAY"
+
+
+UPPERCASE_ACTION_TEXT = """INT. HALLWAY - NIGHT
+
+THE DOOR SLAMS.
+
+MARA
+Who is there?
+"""
+
+
+def test_uppercase_action_line_is_not_a_character_cue():
+    """Sentence-like uppercase lines stay scene action, not attribution."""
+    script = parse_fountain(UPPERCASE_ACTION_TEXT)
+
+    assert {character.name for character in script.characters} == {"MARA"}
+    assert script.scenes[0].characters_present == ["MARA"]
+    assert script.scenes[0].summary.startswith("THE DOOR SLAMS.")
+    assert "THE DOOR SLAMS." in script.scenes[0].summary
+
+
+def test_uppercase_action_lines_ending_in_other_sentence_punctuation():
+    """Action prose ending in ! or ? is not a cue either."""
+    text = """INT. ALLEY - NIGHT
+
+THE CROWD GASPS!
+
+MARA
+What was that?
+
+THE WIND HOWLS?
+"""
+
+    script = parse_fountain(text)
+
+    assert {character.name for character in script.characters} == {"MARA"}
+    assert script.scenes[0].characters_present == ["MARA"]
+    assert "THE CROWD GASPS!" in script.scenes[0].summary
+    assert "THE WIND HOWLS?" in script.scenes[0].summary
+
+
+def test_character_cue_forms_still_parse_as_characters():
+    """Names, parenthetical suffixes, carets and forced @ cues stay cues."""
+    text = """INT. ROOM - DAY
+
+JOHN
+Hello.
+
+MARY (V.O.)
+Still here.
+
+DRIVER^
+No turning back.
+
+@NARRATOR
+Once upon a time.
+"""
+
+    script = parse_fountain(text)
+
+    assert {character.name for character in script.characters} == {
+        "DRIVER",
+        "JOHN",
+        "MARY",
+        "NARRATOR",
+    }
+    assert script.scenes[0].characters_present == ["DRIVER", "JOHN", "MARY", "NARRATOR"]

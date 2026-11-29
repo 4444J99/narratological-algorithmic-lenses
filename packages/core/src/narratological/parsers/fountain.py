@@ -91,6 +91,14 @@ class FountainParser:
         - Not a scene heading
         - Preceded by empty line (not strictly enforced here for robustness)
         - Can contain (cont'd) or (V.O.)
+
+        An uppercase line ending in sentence-terminal punctuation (``.``,
+        ``!`` or ``?``) is action prose, not a cue: genuine cues are short
+        name-like tokens, optionally with a parenthetical suffix, a
+        dual-dialogue caret, or a forced ``@`` prefix, while sentence-like
+        lines such as ``THE DOOR SLAMS.`` are scene action. A parenthetical
+        suffix (``MARY (V.O.)``) ends in ``)`` so it is unaffected, and a
+        forced ``@`` cue keeps its cue status.
         """
         if not line.isupper():
             return False
@@ -104,6 +112,10 @@ class FountainParser:
         # Allow @ symbol for forced character names
         if line.startswith("@"):
             return True
+
+        # Sentence-terminal punctuation marks action prose, not a cue.
+        if line.endswith((".", "!", "?")):
+            return False
 
         return True
 

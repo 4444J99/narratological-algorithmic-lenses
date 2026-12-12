@@ -6,7 +6,7 @@ dev = [
     "httpx>=0.29.0",
     "ruff>=0.17.6",
     "mypy>=2.4.1",
-    "openai>=3.62.0",
+    "openai>=3.66.0",
 ]
 
 [tool.uv.workspace]

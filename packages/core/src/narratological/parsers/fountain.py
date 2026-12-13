@@ -35,21 +35,26 @@ class FountainParser:
         if lines and lines[-1].strip():
             lines.append("")
 
-        for line in lines:
-            line = line.rstrip()
+        lines = [line.rstrip() for line in lines]
+        # A cue is judged by its neighbours; the start of the document and a
+        # scene heading count as the empty line before it.
+        previous = ""
+
+        for index, line in enumerate(lines):
+            following = lines[index + 1] if index + 1 < len(lines) else ""
+            after_break = not previous or self._is_scene_heading(previous)
+            previous = line
 
             if self._is_scene_heading(line):
                 self._finalize_current_scene()
                 self._start_new_scene(line)
-            elif self._is_character_cue(line):
+            elif after_break and following and self._is_character_cue(line):
                 char_name = self._extract_character_name(line)
                 self.characters.add(char_name)
                 self._scene_characters.add(char_name)
-                if self._current_scene:
-                    self._current_content.append(line)
-            else:
-                if self._current_scene:
-                    self._current_content.append(line)
+            elif self._current_scene:
+                # Cues are left out, so the summary is built from the rest.
+                self._current_content.append(line.removeprefix("!"))
 
         self._finalize_current_scene()
 
@@ -84,34 +89,31 @@ class FountainParser:
         return line.upper().startswith(heading_prefixes)
 
     def _is_character_cue(self, line: str) -> bool:
-        """Check if line is a character cue.
+        """Check if a line's own text can be a character cue.
 
-        Fountain rules:
-        - Uppercase
-        - Not a scene heading
-        - Preceded by empty line (not strictly enforced here for robustness)
-        - Can contain (cont'd) or (V.O.)
+        The caller applies the Fountain rule about neighbouring lines: an empty
+        line before the cue and a non-empty line after it. That keeps an
+        isolated uppercase line such as ``BOOM`` as action.
 
-        An uppercase line ending in sentence-terminal punctuation (``.``,
-        ``!`` or ``?``) is action prose, not a cue: genuine cues are short
-        name-like tokens, optionally with a parenthetical suffix, a
-        dual-dialogue caret, or a forced ``@`` prefix, while sentence-like
-        lines such as ``THE DOOR SLAMS.`` are scene action. A parenthetical
-        suffix (``MARY (V.O.)``) ends in ``)`` so it is unaffected, and a
-        forced ``@`` cue keeps its cue status.
+        On its own text a cue must be uppercase apart from a parenthetical
+        extension, such as ``HANS (on the radio)``. A forced ``@`` prefix allows
+        any case, and a forced ``!`` prefix always marks action. An uppercase
+        line ending in sentence punctuation (``.``, ``!`` or ``?``) is action
+        prose.
         """
-        if not line.isupper():
+        if line.startswith("!"):
+            return False
+
+        if line.startswith("@"):
+            return True
+
+        if not self._extract_character_name(line).isupper():
             return False
 
         # Ignore common transitions that might look like characters
         transitions = {"CUT TO:", "FADE OUT.", "SMASH CUT TO:", "FADE IN:", "THE END"}
         if line in transitions:
             return False
-
-        # Has to look like a name
-        # Allow @ symbol for forced character names
-        if line.startswith("@"):
-            return True
 
         # Sentence-terminal punctuation marks action prose, not a cue.
         if line.endswith((".", "!", "?")):
@@ -164,9 +166,6 @@ class FountainParser:
 
         for line in lines:
             if not line.strip():
-                continue
-            # Skip character cues and dialogue (heuristic)
-            if self._is_character_cue(line):
                 continue
             # Skip parentheticals
             if line.strip().startswith("("):

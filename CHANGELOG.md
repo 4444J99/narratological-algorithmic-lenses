@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Fountain parser: uppercase action is no longer read as a character cue. A cue now needs an empty line before it (a scene heading counts) and a line under it; `!` forces action; `@` cues may be mixed case; extensions may be lowercase.
+
 ### Added
 
 - Platinum Sprint: CI/CD workflow, standardized badge row, ADR documentation

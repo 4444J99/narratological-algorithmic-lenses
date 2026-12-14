@@ -7,6 +7,7 @@ different lenses produces different visual experiences.
 
 from __future__ import annotations
 
+import colorsys
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from typing import Literal
@@ -173,18 +174,19 @@ class LensRenderer:
         result = []
         n = len(positions)
         for i, pos in enumerate(positions):
-            hue_shift = (360 * i / n) % 360
+            hue_shift = (360 * i / n) % 360 if n > 0 else 0.0
+            color = _adjust_chromatic_color(pos.color, hue_shift, config.saturation_boost)
             result.append(
                 {
                     "name": pos.name,
                     "x": pos.x,
                     "y": pos.y,
                     "radius": pos.radius * 1.1,
-                    "color": pos.color,
+                    "color": color,
                     "opacity": config.opacity_base,
                     "hue_shift": hue_shift,
                     "saturation_boost": config.saturation_boost,
-                    "stroke_color": pos.color,
+                    "stroke_color": color,
                     "connection_opacity": 0.3,
                     "lens": "chromatic",
                 }
@@ -264,3 +266,22 @@ class LensRenderer:
                 }
             )
         return result
+
+
+def _adjust_chromatic_color(
+    hex_color: str, hue_shift_deg: float, saturation_boost: float
+) -> str:
+    """Apply hue shift (in degrees) and saturation boost to a hex color string."""
+    color_str = hex_color.lstrip("#")
+    if len(color_str) == 3:
+        color_str = "".join(c * 2 for c in color_str)
+    red = int(color_str[0:2], 16) / 255.0
+    green = int(color_str[2:4], 16) / 255.0
+    blue = int(color_str[4:6], 16) / 255.0
+
+    hue, lightness, saturation = colorsys.rgb_to_hls(red, green, blue)
+    shifted_hue = (hue + hue_shift_deg / 360.0) % 1.0
+    boosted_saturation = max(0.0, min(1.0, saturation * saturation_boost))
+
+    channels = colorsys.hls_to_rgb(shifted_hue, lightness, boosted_saturation)
+    return "#" + "".join(f"{round(channel * 255):02x}" for channel in channels)

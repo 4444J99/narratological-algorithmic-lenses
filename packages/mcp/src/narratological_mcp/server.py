@@ -12,7 +12,7 @@ from fastmcp import FastMCP
 
 from narratological.diagnostics.models import DiagnosticContext
 from narratological.diagnostics.runner import create_diagnostic_runner
-from narratological.llm.providers import get_provider
+from narratological.llm.providers import LLMProvider, get_provider
 from narratological.llm.script_doctor import ScriptDoctorAnalyst
 from narratological.loader import load_compendium
 from narratological.models.analyst import AnalystContext
@@ -20,6 +20,15 @@ from narratological.parsers.fountain import parse_fountain
 
 # Initialize FastMCP server
 mcp = FastMCP("Narratological")
+
+
+def _resolve_provider(provider: str, model: str | None) -> LLMProvider:
+    """Resolve an LLM provider without clobbering defaults or breaking MockProvider."""
+    provider_name = provider.strip().lower()
+    kwargs: dict[str, Any] = {}
+    if model is not None and provider_name != "mock":
+        kwargs["model"] = model
+    return get_provider(provider_name, **kwargs)
 
 @mcp.tool()
 def get_available_studies() -> list[dict[str, str]]:
@@ -67,7 +76,7 @@ def diagnose_script(
     script.title = title
 
     # Initialize provider and runner
-    llm = get_provider(provider, model=model)
+    llm = _resolve_provider(provider, model)
     runner = create_diagnostic_runner(llm)
 
     # Run analysis
@@ -103,7 +112,7 @@ def consult_script_doctor(
     context = AnalystContext.from_script(script)
 
     # Initialize doctor
-    llm = get_provider(provider, model=model)
+    llm = _resolve_provider(provider, model)
     doctor = ScriptDoctorAnalyst(llm)
 
     # Perform consultation

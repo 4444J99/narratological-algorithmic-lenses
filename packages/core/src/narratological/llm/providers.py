@@ -21,6 +21,12 @@ if TYPE_CHECKING:
 
 T = TypeVar("T", bound=BaseModel)
 
+# Private schema key: the definitions a merged ``allOf`` property was expanded from.
+_ORIGIN = "x-mock-origin"
+# When ``allOf`` branches repeat a bound, the strictest one applies.
+_LOWER_BOUNDS = ("minimum", "exclusiveMinimum", "minLength", "minItems")
+_UPPER_BOUNDS = ("maximum", "exclusiveMaximum", "maxLength", "maxItems")
+
 
 def _clean_json_content(content: str) -> str:
     """Clean LLM output to ensure valid JSON.
@@ -556,6 +562,7 @@ class MockProvider:
         String ``pattern`` and numeric ``multipleOf`` constraints are not
         synthesized; queue explicit data with ``set_response`` for those.
         """
+        seen_refs = seen_refs | prop_schema.get(_ORIGIN, frozenset())
         ref = prop_schema.get("$ref")
         if isinstance(ref, str) and ref.startswith("#/$defs/"):
             def_name = ref.removeprefix("#/$defs/")
@@ -575,8 +582,10 @@ class MockProvider:
             return prop_schema["enum"][0]
 
         if "allOf" in prop_schema:
-            merged, merged_refs = self._merge_all_of(prop_schema, defs, seen_refs)
-            return self._generate_minimal_value(prop_name, merged, defs, merged_refs)
+            merged = self._merge_all_of(prop_schema, defs, seen_refs)
+            if not merged:
+                return {}  # every branch points back to an enclosing model
+            return self._generate_minimal_value(prop_name, merged, defs, seen_refs)
 
         if "anyOf" in prop_schema:
             non_null = [b for b in prop_schema["anyOf"] if b.get("type") != "null"]
@@ -621,60 +630,77 @@ class MockProvider:
         schema: dict[str, Any],
         defs: dict[str, Any],
         seen_refs: frozenset[str],
-    ) -> tuple[dict[str, Any], frozenset[str]]:
+    ) -> dict[str, Any]:
         """Flatten ``allOf`` branches (and their references) into one schema."""
         merged: dict[str, Any] = {}
-        refs = seen_refs
-        pending = [{k: v for k, v in schema.items() if k != "allOf"}, *schema["allOf"]]
+        expanded: set[str] = set()
+        own = {k: v for k, v in schema.items() if k not in ("allOf", _ORIGIN)}
+        pending: list[tuple[dict[str, Any], frozenset[str]]] = [
+            (branch, frozenset()) for branch in (own, *schema["allOf"])
+        ]
         while pending:
-            branch = dict(pending.pop(0))
+            branch, origin = pending.pop(0)
+            branch = dict(branch)
             ref = branch.pop("$ref", None)
             if isinstance(ref, str):
                 def_name = ref.removeprefix("#/$defs/")
-                if def_name in defs and def_name not in seen_refs:
-                    refs = refs | {def_name}
-                    pending.append(defs[def_name])
-            pending.extend(branch.pop("allOf", []))
+                if def_name in defs and def_name not in seen_refs | expanded:
+                    expanded.add(def_name)
+                    pending.append((defs[def_name], origin | {def_name}))
+            pending.extend((nested, origin) for nested in branch.pop("allOf", []))
             for key, value in branch.items():
                 if key == "properties":
-                    merged[key] = {**merged.get(key, {}), **value}
+                    properties = merged.setdefault(key, {})
+                    for name, prop in value.items():
+                        prop = {**prop, _ORIGIN: origin | prop.get(_ORIGIN, frozenset())}
+                        if name in properties:
+                            prop = {"allOf": [properties[name], prop]}
+                        properties[name] = prop
                 elif key == "required":
                     merged[key] = [*merged.get(key, []), *value]
+                elif key in _LOWER_BOUNDS and key in merged:
+                    merged[key] = max(merged[key], value)
+                elif key in _UPPER_BOUNDS and key in merged:
+                    merged[key] = min(merged[key], value)
                 else:
                     merged[key] = value
-        return merged, refs
+        return merged
 
     def _generate_minimal_number(self, schema: dict[str, Any], integer: bool) -> int | float:
-        """Pick 1 when allowed, otherwise a value just inside the schema's bounds."""
-        low = schema.get("minimum")
-        high = schema.get("maximum")
-        above = schema.get("exclusiveMinimum")
-        below = schema.get("exclusiveMaximum")
+        """Pick 1 when allowed, otherwise a value inside the strictest bounds."""
+        low: Any = schema.get("minimum")
+        high: Any = schema.get("maximum")
+        above: Any = schema.get("exclusiveMinimum")
+        below: Any = schema.get("exclusiveMaximum")
 
         if integer:
-            if above is not None:
-                low = math.floor(above) + 1
-            if below is not None:
-                high = math.ceil(below) - 1
-            value = 1
-            if low is not None and value < low:
-                value = math.ceil(low)
-            if high is not None and value > high:
-                value = math.floor(high)
-            return value
+            lows = [math.ceil(low)] if low is not None else []
+            lows += [math.floor(above) + 1] if above is not None else []
+            highs = [math.floor(high)] if high is not None else []
+            highs += [math.ceil(below) - 1] if below is not None else []
+            value = max([1, *lows])
+            return min([value, *highs])
+
+        # An exclusive bound replaces an inclusive one only when at least as strict.
+        if above is not None and low is not None:
+            low, above = (None, above) if above >= low else (low, None)
+        if below is not None and high is not None:
+            high, below = (None, below) if below <= high else (high, None)
 
         number = 1.0
         too_low = (low is not None and number < low) or (above is not None and number <= above)
         too_high = (high is not None and number > high) or (below is not None and number >= below)
         if not (too_low or too_high):
             return number
-        floor: Any = low if low is not None else above
-        ceiling: Any = high if high is not None else below
-        if floor is None:
-            return float(high) if high is not None else ceiling - 1.0
-        if ceiling is None:
-            return float(low) if low is not None else floor + 1.0
-        return (floor + ceiling) / 2
+        if low is not None:
+            return float(low)
+        if high is not None:
+            return float(high)
+        if above is None:
+            return min(below - 1.0, math.nextafter(below, -math.inf))
+        if below is None:
+            return max(above + 1.0, math.nextafter(above, math.inf))
+        return above / 2 + below / 2
 
 
 def get_provider(provider_name: str, **kwargs: Any) -> LLMProvider:

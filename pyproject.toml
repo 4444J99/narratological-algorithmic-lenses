@@ -66,7 +66,6 @@ module = [
     "tests.*",
     "*.tests.*",
     "scripts.*",
-    "narratological.llm.providers",
     "narratological.llm.roles",
     "narratological.generators.coverage",
     "narratological.llm.synthesis",

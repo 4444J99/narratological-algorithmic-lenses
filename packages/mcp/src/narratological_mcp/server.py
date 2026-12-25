@@ -30,6 +30,7 @@ def _resolve_provider(provider: str, model: str | None) -> LLMProvider:
         kwargs["model"] = model
     return get_provider(provider_name, **kwargs)
 
+
 @mcp.tool()
 def get_available_studies() -> list[dict[str, str]]:
     """List all available narratological studies in the compendium."""

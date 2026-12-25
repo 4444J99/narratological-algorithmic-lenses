@@ -7,6 +7,7 @@ and a MockProvider for testing without API calls.
 from __future__ import annotations
 
 import json
+import math
 import re
 from abc import abstractmethod
 from dataclasses import dataclass, field
@@ -15,10 +16,16 @@ from typing import TYPE_CHECKING, Any, Protocol, TypeVar, runtime_checkable
 from pydantic import BaseModel
 
 if TYPE_CHECKING:
-    pass
+    from openai.types.chat import ChatCompletionMessageParam
 
 
 T = TypeVar("T", bound=BaseModel)
+
+# Private schema key: the definitions a merged ``allOf`` property was expanded from.
+_ORIGIN = "x-mock-origin"
+# When ``allOf`` branches repeat a bound, the strictest one applies.
+_LOWER_BOUNDS = ("minimum", "exclusiveMinimum", "minLength", "minItems")
+_UPPER_BOUNDS = ("maximum", "exclusiveMaximum", "maxLength", "maxItems")
 
 
 def _clean_json_content(content: str) -> str:
@@ -265,7 +272,7 @@ class OllamaProvider:
 
     def complete(self, prompt: str, *, system: str | None = None) -> CompletionResult:
         """Generate a text completion using Ollama."""
-        messages: list[dict[str, str]] = []
+        messages: list[ChatCompletionMessageParam] = []
         if system:
             messages.append({"role": "system", "content": system})
         messages.append({"role": "user", "content": prompt})
@@ -359,18 +366,15 @@ class OpenAIProvider:
                 "openai package required. Install with: pip install openai"
             ) from e
 
-        client_kwargs = {}
-        if base_url:
-            client_kwargs["base_url"] = base_url
-
-        self.client = openai.OpenAI(**client_kwargs)
+        # None lets the client fall back to OPENAI_BASE_URL or its default.
+        self.client = openai.OpenAI(base_url=base_url or None)
         self.model = model
         self.max_tokens = max_tokens
         self.base_url = base_url
 
     def complete(self, prompt: str, *, system: str | None = None) -> CompletionResult:
         """Generate a text completion using OpenAI."""
-        messages: list[dict[str, str]] = []
+        messages: list[ChatCompletionMessageParam] = []
         if system:
             messages.append({"role": "system", "content": system})
         messages.append({"role": "user", "content": prompt})
@@ -529,6 +533,11 @@ class MockProvider:
     ) -> dict[str, Any]:
         """Generate minimal valid data from a JSON schema."""
         root_defs = schema.get("$defs", {}) if defs is None else defs
+        # A self-referencing model's root schema is only a pointer into $defs.
+        root_ref = schema.get("$ref", "").removeprefix("#/$defs/")
+        if "properties" not in schema and root_ref in root_defs:
+            schema = root_defs[root_ref]
+            seen_refs = seen_refs | {root_ref}
         result: dict[str, Any] = {}
         properties = schema.get("properties", {})
         required = schema.get("required", [])
@@ -548,7 +557,12 @@ class MockProvider:
         defs: dict[str, Any],
         seen_refs: frozenset[str],
     ) -> Any:
-        """Generate a minimal valid value for a JSON schema property."""
+        """Generate a minimal valid value for a JSON schema property.
+
+        String ``pattern`` and numeric ``multipleOf`` constraints are not
+        synthesized; queue explicit data with ``set_response`` for those.
+        """
+        seen_refs = seen_refs | prop_schema.get(_ORIGIN, frozenset())
         ref = prop_schema.get("$ref")
         if isinstance(ref, str) and ref.startswith("#/$defs/"):
             def_name = ref.removeprefix("#/$defs/")
@@ -561,31 +575,171 @@ class MockProvider:
                 )
             return {}
 
+        if "allOf" in prop_schema:
+            merged = self._merge_all_of(prop_schema, defs, seen_refs)
+            if not merged:
+                return {}  # every branch points back to an enclosing model
+            return self._generate_minimal_value(prop_name, merged, defs, seen_refs)
+
+        if "const" in prop_schema:
+            return prop_schema["const"]
+
         if "enum" in prop_schema and prop_schema["enum"]:
             return prop_schema["enum"][0]
 
         if "anyOf" in prop_schema:
             non_null = [b for b in prop_schema["anyOf"] if b.get("type") != "null"]
-            if non_null:
-                return self._generate_minimal_value(prop_name, non_null[0], defs, seen_refs)
-            return None
+            # A branch that leads back to an enclosing model is used only as a last resort.
+            finite = [b for b in non_null if not self._leads_back(b, seen_refs)]
+            if not finite and (not non_null or len(non_null) < len(prop_schema["anyOf"])):
+                return None
+            return self._generate_minimal_value(prop_name, (finite or non_null)[0], defs, seen_refs)
 
-        prop_type = prop_schema.get("type", "string")
+        default_type = "object" if "properties" in prop_schema else "string"
+        prop_type = prop_schema.get("type", default_type)
         if prop_type == "string":
-            return f"mock_{prop_name}"
-        if prop_type == "integer":
-            return prop_schema.get("minimum", 1)
-        if prop_type == "number":
-            return prop_schema.get("minimum", 1.0)
+            value = f"mock_{prop_name}".ljust(prop_schema.get("minLength", 0), "x")
+            return value[: prop_schema.get("maxLength")]
+        if prop_type in ("integer", "number"):
+            return self._generate_minimal_number(prop_schema, prop_type == "integer")
         if prop_type == "boolean":
             return False
         if prop_type == "array":
-            return []
+            prefix = prop_schema.get("prefixItems", [])
+            length = self._array_length(prop_schema)
+            item_schema = prop_schema.get("items") or {}
+            return [
+                self._generate_minimal_value(
+                    prop_name,
+                    prefix[i] if i < len(prefix) else item_schema,
+                    defs,
+                    seen_refs,
+                )
+                for i in range(length)
+            ]
         if prop_type == "object":
             if "properties" in prop_schema:
                 return self._generate_minimal_data(prop_schema, defs, seen_refs)
             return {}
         return None
+
+    def _merge_all_of(
+        self,
+        schema: dict[str, Any],
+        defs: dict[str, Any],
+        seen_refs: frozenset[str],
+    ) -> dict[str, Any]:
+        """Flatten ``allOf`` branches (and their references) into one schema."""
+        merged: dict[str, Any] = {}
+        expanded: set[str] = set()
+        own = {k: v for k, v in schema.items() if k not in ("allOf", _ORIGIN)}
+        pending: list[tuple[dict[str, Any], frozenset[str]]] = [
+            (branch, frozenset()) for branch in (own, *schema["allOf"])
+        ]
+        while pending:
+            branch, origin = pending.pop(0)
+            branch = dict(branch)
+            ref = branch.pop("$ref", None)
+            if isinstance(ref, str):
+                def_name = ref.removeprefix("#/$defs/")
+                if def_name in defs and def_name not in seen_refs | expanded:
+                    expanded.add(def_name)
+                    pending.append((defs[def_name], origin | {def_name}))
+            pending.extend((nested, origin) for nested in branch.pop("allOf", []))
+            for key, value in branch.items():
+                if key == "properties":
+                    properties = merged.setdefault(key, {})
+                    for name, prop in value.items():
+                        prop = {**prop, _ORIGIN: origin | prop.get(_ORIGIN, frozenset())}
+                        if name in properties:
+                            prop = {"allOf": [properties[name], prop]}
+                        properties[name] = prop
+                elif key == "required":
+                    merged[key] = [*merged.get(key, []), *value]
+                elif key in _LOWER_BOUNDS and key in merged:
+                    merged[key] = max(merged[key], value)
+                elif key in _UPPER_BOUNDS and key in merged:
+                    merged[key] = min(merged[key], value)
+                elif key == "enum" and key in merged:
+                    merged[key] = [
+                        item
+                        for item in merged[key]
+                        if any(_json_equal(item, other) for other in value)
+                    ]
+                    if not merged[key]:
+                        raise ValueError("allOf enum branches share no value")
+                else:
+                    merged[key] = value
+        # Without properties to carry it, the expanded ancestry rides on the schema itself.
+        if merged and expanded and "properties" not in merged:
+            merged[_ORIGIN] = frozenset(expanded)
+        return merged
+
+    def _leads_back(self, schema: dict[str, Any], seen_refs: frozenset[str]) -> bool:
+        """Whether generating ``schema`` must re-enter an enclosing model."""
+        if schema.get("$ref", "").removeprefix("#/$defs/") in seen_refs:
+            return True
+        if any(self._leads_back(branch, seen_refs) for branch in schema.get("allOf", [])):
+            return True
+        # Look at the array positions that would actually be generated.
+        length = self._array_length(schema)
+        positions = schema.get("prefixItems", [])[:length]
+        if length > len(positions):
+            positions = [*positions, schema.get("items") or {}]
+        return any(self._leads_back(item, seen_refs) for item in positions)
+
+    @staticmethod
+    def _array_length(schema: dict[str, Any]) -> int:
+        """Items to generate: prefixItems binds existing positions, maxItems may allow fewer."""
+        prefix = len(schema.get("prefixItems", []))
+        return max(schema.get("minItems", 0), min(prefix, schema.get("maxItems", prefix)))
+
+    def _generate_minimal_number(self, schema: dict[str, Any], integer: bool) -> int | float:
+        """Pick 1 when allowed, otherwise a value inside the strictest bounds."""
+        low: Any = schema.get("minimum")
+        high: Any = schema.get("maximum")
+        above: Any = schema.get("exclusiveMinimum")
+        below: Any = schema.get("exclusiveMaximum")
+
+        if integer:
+            lows = [math.ceil(low)] if low is not None else []
+            lows += [math.floor(above) + 1] if above is not None else []
+            highs = [math.floor(high)] if high is not None else []
+            highs += [math.ceil(below) - 1] if below is not None else []
+            value = max([1, *lows])
+            return min([value, *highs])
+
+        # An exclusive bound replaces an inclusive one only when at least as strict.
+        if above is not None and low is not None:
+            low, above = (None, above) if above >= low else (low, None)
+        if below is not None and high is not None:
+            high, below = (None, below) if below <= high else (high, None)
+
+        number = 1.0
+        too_low = (low is not None and number < low) or (above is not None and number <= above)
+        too_high = (high is not None and number > high) or (below is not None and number >= below)
+        if not (too_low or too_high):
+            return number
+        if low is not None:
+            return float(low)
+        if high is not None:
+            return float(high)
+        if above is None:
+            return min(below - 1.0, math.nextafter(below, -math.inf))
+        if below is None:
+            return max(above + 1.0, math.nextafter(above, math.inf))
+        return above / 2 + below / 2
+
+
+def _json_equal(left: Any, right: Any) -> bool:
+    """JSON Schema equality: booleans are not numbers, at any depth."""
+    if isinstance(left, bool) or isinstance(right, bool):
+        return left is right
+    if isinstance(left, list | tuple) and isinstance(right, list | tuple):
+        return len(left) == len(right) and all(map(_json_equal, left, right))
+    if isinstance(left, dict) and isinstance(right, dict):
+        return left.keys() == right.keys() and all(_json_equal(v, right[k]) for k, v in left.items())
+    return bool(left == right)
 
 
 def get_provider(provider_name: str, **kwargs: Any) -> LLMProvider:

@@ -661,14 +661,10 @@ class MockProvider:
                 elif key in _UPPER_BOUNDS and key in merged:
                     merged[key] = min(merged[key], value)
                 elif key == "enum" and key in merged:
-                    # JSON Schema keeps booleans and numbers apart; Python's == does not.
                     merged[key] = [
                         item
                         for item in merged[key]
-                        if any(
-                            item == other and isinstance(item, bool) == isinstance(other, bool)
-                            for other in value
-                        )
+                        if any(_json_equal(item, other) for other in value)
                     ]
                     if not merged[key]:
                         raise ValueError("allOf enum branches share no value")
@@ -733,6 +729,17 @@ class MockProvider:
         if below is None:
             return max(above + 1.0, math.nextafter(above, math.inf))
         return above / 2 + below / 2
+
+
+def _json_equal(left: Any, right: Any) -> bool:
+    """JSON Schema equality: booleans are not numbers, at any depth."""
+    if isinstance(left, bool) or isinstance(right, bool):
+        return left is right
+    if isinstance(left, list | tuple) and isinstance(right, list | tuple):
+        return len(left) == len(right) and all(map(_json_equal, left, right))
+    if isinstance(left, dict) and isinstance(right, dict):
+        return left.keys() == right.keys() and all(_json_equal(v, right[k]) for k, v in left.items())
+    return bool(left == right)
 
 
 def get_provider(provider_name: str, **kwargs: Any) -> LLMProvider:

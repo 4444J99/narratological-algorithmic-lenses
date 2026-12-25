@@ -164,6 +164,9 @@ def test_mock_data_enum_types_and_recursive_prefix_items() -> None:
     assert value == 1
     assert type(value) is int
 
+    nested = {"allOf": [{"enum": [[True], {"a": False}, "ok"]}, {"enum": ["ok", [1], {"a": 0}]}]}
+    assert MockProvider()._generate_minimal_value("choice", nested, {}, frozenset()) == "ok"
+
     array = {"type": "array", "minItems": 1, "prefixItems": [{"$ref": "#/$defs/Node"}]}
     children = {"anyOf": [array, {"type": "null"}]}
     seen = frozenset({"Node"})

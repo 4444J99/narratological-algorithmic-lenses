@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- MCP package requires `fastmcp>=3.0.0`, the first release with the `list_tools()` call the tests use. `MockProvider` output now honors `const`, `allOf`, string length, list length and numeric bounds, and handles self-referencing models. `narratological.llm.providers` is type-checked again.
 - MCP server: `diagnose_script` and `consult_script_doctor` no longer pass `model=None` or a `model` argument to `MockProvider`, preserving default provider models and letting `provider="mock"` run cleanly; `MockProvider` now resolves `$ref` sub-models in structured output schemas; `scripts/test_mcp_smoke.py` now uses FastMCP's `list_tools()` API and verifies all four tools instead of silently accepting an empty tool list.
 - Fountain parser: uppercase action is no longer read as a character cue. A cue now needs an empty line before it (a scene heading counts) and a line under it; `!` forces action; `@` cues may be mixed case; extensions may be lowercase.
 

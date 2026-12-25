@@ -7,6 +7,7 @@ and a MockProvider for testing without API calls.
 from __future__ import annotations
 
 import json
+import math
 import re
 from abc import abstractmethod
 from dataclasses import dataclass, field
@@ -15,7 +16,7 @@ from typing import TYPE_CHECKING, Any, Protocol, TypeVar, runtime_checkable
 from pydantic import BaseModel
 
 if TYPE_CHECKING:
-    pass
+    from openai.types.chat import ChatCompletionMessageParam
 
 
 T = TypeVar("T", bound=BaseModel)
@@ -265,7 +266,7 @@ class OllamaProvider:
 
     def complete(self, prompt: str, *, system: str | None = None) -> CompletionResult:
         """Generate a text completion using Ollama."""
-        messages: list[dict[str, str]] = []
+        messages: list[ChatCompletionMessageParam] = []
         if system:
             messages.append({"role": "system", "content": system})
         messages.append({"role": "user", "content": prompt})
@@ -359,18 +360,15 @@ class OpenAIProvider:
                 "openai package required. Install with: pip install openai"
             ) from e
 
-        client_kwargs = {}
-        if base_url:
-            client_kwargs["base_url"] = base_url
-
-        self.client = openai.OpenAI(**client_kwargs)
+        # None lets the client fall back to OPENAI_BASE_URL or its default.
+        self.client = openai.OpenAI(base_url=base_url or None)
         self.model = model
         self.max_tokens = max_tokens
         self.base_url = base_url
 
     def complete(self, prompt: str, *, system: str | None = None) -> CompletionResult:
         """Generate a text completion using OpenAI."""
-        messages: list[dict[str, str]] = []
+        messages: list[ChatCompletionMessageParam] = []
         if system:
             messages.append({"role": "system", "content": system})
         messages.append({"role": "user", "content": prompt})
@@ -529,6 +527,11 @@ class MockProvider:
     ) -> dict[str, Any]:
         """Generate minimal valid data from a JSON schema."""
         root_defs = schema.get("$defs", {}) if defs is None else defs
+        # A self-referencing model's root schema is only a pointer into $defs.
+        root_ref = schema.get("$ref", "").removeprefix("#/$defs/")
+        if "properties" not in schema and root_ref in root_defs:
+            schema = root_defs[root_ref]
+            seen_refs = seen_refs | {root_ref}
         result: dict[str, Any] = {}
         properties = schema.get("properties", {})
         required = schema.get("required", [])
@@ -548,7 +551,11 @@ class MockProvider:
         defs: dict[str, Any],
         seen_refs: frozenset[str],
     ) -> Any:
-        """Generate a minimal valid value for a JSON schema property."""
+        """Generate a minimal valid value for a JSON schema property.
+
+        String ``pattern`` and numeric ``multipleOf`` constraints are not
+        synthesized; queue explicit data with ``set_response`` for those.
+        """
         ref = prop_schema.get("$ref")
         if isinstance(ref, str) and ref.startswith("#/$defs/"):
             def_name = ref.removeprefix("#/$defs/")
@@ -561,31 +568,113 @@ class MockProvider:
                 )
             return {}
 
+        if "const" in prop_schema:
+            return prop_schema["const"]
+
         if "enum" in prop_schema and prop_schema["enum"]:
             return prop_schema["enum"][0]
 
+        if "allOf" in prop_schema:
+            merged, merged_refs = self._merge_all_of(prop_schema, defs, seen_refs)
+            return self._generate_minimal_value(prop_name, merged, defs, merged_refs)
+
         if "anyOf" in prop_schema:
             non_null = [b for b in prop_schema["anyOf"] if b.get("type") != "null"]
-            if non_null:
-                return self._generate_minimal_value(prop_name, non_null[0], defs, seen_refs)
-            return None
+            # A nullable reference back to an enclosing model ends the recursion.
+            recursive = bool(non_null) and (
+                non_null[0].get("$ref", "").removeprefix("#/$defs/") in seen_refs
+            )
+            if not non_null or (recursive and len(non_null) < len(prop_schema["anyOf"])):
+                return None
+            return self._generate_minimal_value(prop_name, non_null[0], defs, seen_refs)
 
-        prop_type = prop_schema.get("type", "string")
+        default_type = "object" if "properties" in prop_schema else "string"
+        prop_type = prop_schema.get("type", default_type)
         if prop_type == "string":
-            return f"mock_{prop_name}"
-        if prop_type == "integer":
-            return prop_schema.get("minimum", 1)
-        if prop_type == "number":
-            return prop_schema.get("minimum", 1.0)
+            value = f"mock_{prop_name}".ljust(prop_schema.get("minLength", 0), "x")
+            return value[: prop_schema.get("maxLength")]
+        if prop_type in ("integer", "number"):
+            return self._generate_minimal_number(prop_schema, prop_type == "integer")
         if prop_type == "boolean":
             return False
         if prop_type == "array":
-            return []
+            prefix = prop_schema.get("prefixItems", [])
+            length = max(prop_schema.get("minItems", 0), len(prefix))
+            item_schema = prop_schema.get("items") or {}
+            return [
+                self._generate_minimal_value(
+                    prop_name,
+                    prefix[i] if i < len(prefix) else item_schema,
+                    defs,
+                    seen_refs,
+                )
+                for i in range(length)
+            ]
         if prop_type == "object":
             if "properties" in prop_schema:
                 return self._generate_minimal_data(prop_schema, defs, seen_refs)
             return {}
         return None
+
+    def _merge_all_of(
+        self,
+        schema: dict[str, Any],
+        defs: dict[str, Any],
+        seen_refs: frozenset[str],
+    ) -> tuple[dict[str, Any], frozenset[str]]:
+        """Flatten ``allOf`` branches (and their references) into one schema."""
+        merged: dict[str, Any] = {}
+        refs = seen_refs
+        pending = [{k: v for k, v in schema.items() if k != "allOf"}, *schema["allOf"]]
+        while pending:
+            branch = dict(pending.pop(0))
+            ref = branch.pop("$ref", None)
+            if isinstance(ref, str):
+                def_name = ref.removeprefix("#/$defs/")
+                if def_name in defs and def_name not in seen_refs:
+                    refs = refs | {def_name}
+                    pending.append(defs[def_name])
+            pending.extend(branch.pop("allOf", []))
+            for key, value in branch.items():
+                if key == "properties":
+                    merged[key] = {**merged.get(key, {}), **value}
+                elif key == "required":
+                    merged[key] = [*merged.get(key, []), *value]
+                else:
+                    merged[key] = value
+        return merged, refs
+
+    def _generate_minimal_number(self, schema: dict[str, Any], integer: bool) -> int | float:
+        """Pick 1 when allowed, otherwise a value just inside the schema's bounds."""
+        low = schema.get("minimum")
+        high = schema.get("maximum")
+        above = schema.get("exclusiveMinimum")
+        below = schema.get("exclusiveMaximum")
+
+        if integer:
+            if above is not None:
+                low = math.floor(above) + 1
+            if below is not None:
+                high = math.ceil(below) - 1
+            value = 1
+            if low is not None and value < low:
+                value = math.ceil(low)
+            if high is not None and value > high:
+                value = math.floor(high)
+            return value
+
+        number = 1.0
+        too_low = (low is not None and number < low) or (above is not None and number <= above)
+        too_high = (high is not None and number > high) or (below is not None and number >= below)
+        if not (too_low or too_high):
+            return number
+        floor: Any = low if low is not None else above
+        ceiling: Any = high if high is not None else below
+        if floor is None:
+            return float(high) if high is not None else ceiling - 1.0
+        if ceiling is None:
+            return float(low) if low is not None else floor + 1.0
+        return (floor + ceiling) / 2
 
 
 def get_provider(provider_name: str, **kwargs: Any) -> LLMProvider:

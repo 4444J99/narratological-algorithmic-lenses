@@ -589,13 +589,11 @@ class MockProvider:
 
         if "anyOf" in prop_schema:
             non_null = [b for b in prop_schema["anyOf"] if b.get("type") != "null"]
-            # A nullable reference back to an enclosing model ends the recursion.
-            recursive = bool(non_null) and (
-                non_null[0].get("$ref", "").removeprefix("#/$defs/") in seen_refs
-            )
-            if not non_null or (recursive and len(non_null) < len(prop_schema["anyOf"])):
+            # A branch that leads back to an enclosing model is used only as a last resort.
+            finite = [b for b in non_null if not self._leads_back(b, seen_refs)]
+            if not finite and (not non_null or len(non_null) < len(prop_schema["anyOf"])):
                 return None
-            return self._generate_minimal_value(prop_name, non_null[0], defs, seen_refs)
+            return self._generate_minimal_value(prop_name, (finite or non_null)[0], defs, seen_refs)
 
         default_type = "object" if "properties" in prop_schema else "string"
         prop_type = prop_schema.get("type", default_type)
@@ -608,7 +606,11 @@ class MockProvider:
             return False
         if prop_type == "array":
             prefix = prop_schema.get("prefixItems", [])
-            length = max(prop_schema.get("minItems", 0), len(prefix))
+            # prefixItems constrains positions that exist; maxItems may allow fewer.
+            length = max(
+                prop_schema.get("minItems", 0),
+                min(len(prefix), prop_schema.get("maxItems", len(prefix))),
+            )
             item_schema = prop_schema.get("items") or {}
             return [
                 self._generate_minimal_value(
@@ -662,9 +664,26 @@ class MockProvider:
                     merged[key] = max(merged[key], value)
                 elif key in _UPPER_BOUNDS and key in merged:
                     merged[key] = min(merged[key], value)
+                elif key == "enum" and key in merged:
+                    merged[key] = [item for item in merged[key] if item in value]
+                    if not merged[key]:
+                        raise ValueError("allOf enum branches share no value")
                 else:
                     merged[key] = value
+        # Without properties to carry it, the expanded ancestry rides on the schema itself.
+        if merged and expanded and "properties" not in merged:
+            merged[_ORIGIN] = frozenset(expanded)
         return merged
+
+    def _leads_back(self, schema: dict[str, Any], seen_refs: frozenset[str]) -> bool:
+        """Whether generating ``schema`` must re-enter an enclosing model."""
+        if schema.get("$ref", "").removeprefix("#/$defs/") in seen_refs:
+            return True
+        if any(self._leads_back(branch, seen_refs) for branch in schema.get("allOf", [])):
+            return True
+        return schema.get("minItems", 0) > 0 and self._leads_back(
+            schema.get("items") or {}, seen_refs
+        )
 
     def _generate_minimal_number(self, schema: dict[str, Any], integer: bool) -> int | float:
         """Pick 1 when allowed, otherwise a value inside the strictest bounds."""

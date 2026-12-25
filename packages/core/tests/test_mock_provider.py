@@ -101,3 +101,52 @@ def test_mock_data_all_of_sibling_and_self_references() -> None:
         "loop": {"size": 1},
         "chain": {"next": {}},
     }
+
+
+def test_mock_data_recursive_arrays_prefix_length_and_enums() -> None:
+    nested_ref = {"allOf": [{"$ref": "#/$defs/Nested"}]}
+    node_array = {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/Node"}}
+    node: dict[str, Any] = {
+        "type": "object",
+        "required": ["children"],
+        "properties": {"children": {"anyOf": [node_array, {"type": "null"}]}},
+    }
+    schema: dict[str, Any] = {
+        "type": "object",
+        "required": ["nested", "node", "short", "choice"],
+        "properties": {
+            "nested": nested_ref,
+            "node": {"$ref": "#/$defs/Node"},
+            "short": {
+                "type": "array",
+                "maxItems": 1,
+                "prefixItems": [{"type": "integer"}, {"type": "integer"}],
+            },
+            "choice": {"allOf": [{"enum": ["a", "b"]}, {"enum": ["c", "a"]}]},
+        },
+        "$defs": {
+            "Nested": {
+                "anyOf": [
+                    {"type": "array", "minItems": 1, "items": nested_ref},
+                    {"type": "string"},
+                ]
+            },
+            "Node": node,
+        },
+    }
+
+    data = MockProvider()._generate_minimal_data(schema)
+
+    assert data == {
+        "nested": "mock_nested",
+        "node": {"children": None},
+        "short": [1],
+        "choice": "a",
+    }
+
+
+def test_mock_data_rejects_disjoint_enum_branches() -> None:
+    schema = {"allOf": [{"enum": ["a"]}, {"enum": ["b"]}]}
+
+    with pytest.raises(ValueError, match="share no value"):
+        MockProvider()._generate_minimal_value("choice", schema, {}, frozenset())

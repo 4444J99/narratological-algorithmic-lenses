@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- CI: Release Drafter v8, with its config moved to the `when` and `version-resolver` category form; same labels and version bumps
 - README.md: fix study count (28), expand repo layout to all 13 spec directories, add Protocol Framework section, add Project History section, link roadmap from closing line
 
 ## [0.1.0] - 2026-02-11

@@ -575,17 +575,17 @@ class MockProvider:
                 )
             return {}
 
-        if "const" in prop_schema:
-            return prop_schema["const"]
-
-        if "enum" in prop_schema and prop_schema["enum"]:
-            return prop_schema["enum"][0]
-
         if "allOf" in prop_schema:
             merged = self._merge_all_of(prop_schema, defs, seen_refs)
             if not merged:
                 return {}  # every branch points back to an enclosing model
             return self._generate_minimal_value(prop_name, merged, defs, seen_refs)
+
+        if "const" in prop_schema:
+            return prop_schema["const"]
+
+        if "enum" in prop_schema and prop_schema["enum"]:
+            return prop_schema["enum"][0]
 
         if "anyOf" in prop_schema:
             non_null = [b for b in prop_schema["anyOf"] if b.get("type") != "null"]

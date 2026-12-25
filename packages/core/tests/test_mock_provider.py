@@ -145,6 +145,12 @@ def test_mock_data_recursive_arrays_prefix_length_and_enums() -> None:
     }
 
 
+def test_mock_data_intersects_an_enum_beside_all_of() -> None:
+    schema = {"enum": ["a", "b"], "allOf": [{"enum": ["b"]}]}
+
+    assert MockProvider()._generate_minimal_value("choice", schema, {}, frozenset()) == "b"
+
+
 def test_mock_data_rejects_disjoint_enum_branches() -> None:
     schema = {"allOf": [{"enum": ["a"]}, {"enum": ["b"]}]}
 

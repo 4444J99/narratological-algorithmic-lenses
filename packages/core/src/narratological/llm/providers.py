@@ -606,11 +606,7 @@ class MockProvider:
             return False
         if prop_type == "array":
             prefix = prop_schema.get("prefixItems", [])
-            # prefixItems constrains positions that exist; maxItems may allow fewer.
-            length = max(
-                prop_schema.get("minItems", 0),
-                min(len(prefix), prop_schema.get("maxItems", len(prefix))),
-            )
+            length = self._array_length(prop_schema)
             item_schema = prop_schema.get("items") or {}
             return [
                 self._generate_minimal_value(
@@ -665,7 +661,15 @@ class MockProvider:
                 elif key in _UPPER_BOUNDS and key in merged:
                     merged[key] = min(merged[key], value)
                 elif key == "enum" and key in merged:
-                    merged[key] = [item for item in merged[key] if item in value]
+                    # JSON Schema keeps booleans and numbers apart; Python's == does not.
+                    merged[key] = [
+                        item
+                        for item in merged[key]
+                        if any(
+                            item == other and isinstance(item, bool) == isinstance(other, bool)
+                            for other in value
+                        )
+                    ]
                     if not merged[key]:
                         raise ValueError("allOf enum branches share no value")
                 else:
@@ -681,9 +685,18 @@ class MockProvider:
             return True
         if any(self._leads_back(branch, seen_refs) for branch in schema.get("allOf", [])):
             return True
-        return schema.get("minItems", 0) > 0 and self._leads_back(
-            schema.get("items") or {}, seen_refs
-        )
+        # Look at the array positions that would actually be generated.
+        length = self._array_length(schema)
+        positions = schema.get("prefixItems", [])[:length]
+        if length > len(positions):
+            positions = [*positions, schema.get("items") or {}]
+        return any(self._leads_back(item, seen_refs) for item in positions)
+
+    @staticmethod
+    def _array_length(schema: dict[str, Any]) -> int:
+        """Items to generate: prefixItems binds existing positions, maxItems may allow fewer."""
+        prefix = len(schema.get("prefixItems", []))
+        return max(schema.get("minItems", 0), min(prefix, schema.get("maxItems", prefix)))
 
     def _generate_minimal_number(self, schema: dict[str, Any], integer: bool) -> int | float:
         """Pick 1 when allowed, otherwise a value inside the strictest bounds."""

@@ -156,3 +156,15 @@ def test_mock_data_rejects_disjoint_enum_branches() -> None:
 
     with pytest.raises(ValueError, match="share no value"):
         MockProvider()._generate_minimal_value("choice", schema, {}, frozenset())
+
+
+def test_mock_data_enum_types_and_recursive_prefix_items() -> None:
+    choice = {"allOf": [{"enum": [True, 1]}, {"enum": [1]}]}
+    value = MockProvider()._generate_minimal_value("choice", choice, {}, frozenset())
+    assert value == 1
+    assert type(value) is int
+
+    array = {"type": "array", "minItems": 1, "prefixItems": [{"$ref": "#/$defs/Node"}]}
+    children = {"anyOf": [array, {"type": "null"}]}
+    seen = frozenset({"Node"})
+    assert MockProvider()._generate_minimal_value("children", children, {}, seen) is None

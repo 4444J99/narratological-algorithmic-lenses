@@ -521,31 +521,71 @@ class MockProvider:
         minimal_data = self._generate_minimal_data(schema_info)
         return schema.model_validate(minimal_data)
 
-    def _generate_minimal_data(self, schema: dict[str, Any]) -> dict[str, Any]:
+    def _generate_minimal_data(
+        self,
+        schema: dict[str, Any],
+        defs: dict[str, Any] | None = None,
+        seen_refs: frozenset[str] = frozenset(),
+    ) -> dict[str, Any]:
         """Generate minimal valid data from a JSON schema."""
+        root_defs = schema.get("$defs", {}) if defs is None else defs
         result: dict[str, Any] = {}
         properties = schema.get("properties", {})
         required = schema.get("required", [])
 
         for prop_name, prop_schema in properties.items():
             if prop_name in required:
-                prop_type = prop_schema.get("type", "string")
-                if prop_type == "string":
-                    result[prop_name] = f"mock_{prop_name}"
-                elif prop_type == "integer":
-                    result[prop_name] = prop_schema.get("minimum", 1)
-                elif prop_type == "number":
-                    result[prop_name] = prop_schema.get("minimum", 1.0)
-                elif prop_type == "boolean":
-                    result[prop_name] = False
-                elif prop_type == "array":
-                    result[prop_name] = []
-                elif prop_type == "object":
-                    result[prop_name] = {}
-                else:
-                    result[prop_name] = None
+                result[prop_name] = self._generate_minimal_value(
+                    prop_name, prop_schema, root_defs, seen_refs
+                )
 
         return result
+
+    def _generate_minimal_value(
+        self,
+        prop_name: str,
+        prop_schema: dict[str, Any],
+        defs: dict[str, Any],
+        seen_refs: frozenset[str],
+    ) -> Any:
+        """Generate a minimal valid value for a JSON schema property."""
+        ref = prop_schema.get("$ref")
+        if isinstance(ref, str) and ref.startswith("#/$defs/"):
+            def_name = ref.removeprefix("#/$defs/")
+            if def_name in defs and def_name not in seen_refs:
+                target = defs[def_name]
+                if "properties" in target:
+                    return self._generate_minimal_data(target, defs, seen_refs | {def_name})
+                return self._generate_minimal_value(
+                    prop_name, target, defs, seen_refs | {def_name}
+                )
+            return {}
+
+        if "enum" in prop_schema and prop_schema["enum"]:
+            return prop_schema["enum"][0]
+
+        if "anyOf" in prop_schema:
+            non_null = [b for b in prop_schema["anyOf"] if b.get("type") != "null"]
+            if non_null:
+                return self._generate_minimal_value(prop_name, non_null[0], defs, seen_refs)
+            return None
+
+        prop_type = prop_schema.get("type", "string")
+        if prop_type == "string":
+            return f"mock_{prop_name}"
+        if prop_type == "integer":
+            return prop_schema.get("minimum", 1)
+        if prop_type == "number":
+            return prop_schema.get("minimum", 1.0)
+        if prop_type == "boolean":
+            return False
+        if prop_type == "array":
+            return []
+        if prop_type == "object":
+            if "properties" in prop_schema:
+                return self._generate_minimal_data(prop_schema, defs, seen_refs)
+            return {}
+        return None
 
 
 def get_provider(provider_name: str, **kwargs: Any) -> LLMProvider:
